@@ -403,3 +403,24 @@ Shared Drive above, and work once `GOOGLE_OAUTH_CLIENT_ID` and
    **Not configured** turn into an active "Connect" button.
 5. Sign in to the CRM with your email and password, then use **Connect
    Gmail** on the Messages screen and **Connect** on the Calendar screen.
+   The Google account you choose does not have to match your CRM sign-in
+   address; the CRM records the address you connected and shows it under
+   Integrations. One Google account can be connected to one CRM account.
+
+### When Google refuses the connection
+
+The CRM shows Google's reason on the dashboard card after you are sent back.
+What the Google page itself says tells you which setting is wrong:
+
+| What Google shows | Why | Fix |
+| --- | --- | --- |
+| "Access blocked: this app has not completed the Google verification process" or "has not been verified" (Error 403: access_denied) | The consent screen is **External** and in **Testing**, and your address is not on its test-user list; or the app is in production without verification for the Gmail scopes | For a Google Workspace agency, set **OAuth consent screen -> User type** to **Internal**: every account in the Workspace can then connect with no verification. Otherwise add each staff address under **Test users** (up to 100). Publishing an External app for Gmail scopes requires Google's verification review, which is slower. |
+| "Error 400: redirect_uri_mismatch" | The site's callback address is not on the OAuth client | Add `https://<your site>/api/auth/gmail/callback` and `/api/auth/calendar/callback` exactly, with the same scheme and host, under **Authorized redirect URIs**. |
+| "Error 400: invalid_scope" or a scope warning | The Gmail or Calendar API is not enabled, or the scopes are missing from the consent screen | **APIs & Services -> Library**: enable the Gmail API and Google Calendar API; then under the consent screen's **Scopes**, add gmail.send, gmail.readonly, userinfo.email and calendar.events. |
+| "This app is blocked" or "admin_policy_enforced" | The Workspace administrator restricts third-party apps | **Google Admin -> Security -> Access and data control -> API controls**: mark the app as trusted, or allow its client ID. |
+| "Error 401: invalid_client" or "Google refused the connection after consent" on the CRM card | The client secret in the deployment does not match the client, or the redirect URI differs from the one the client lists | Copy `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` again from the client's page and redeploy; check the redirect URI. |
+| "This account is already connected by another member of staff" on the CRM card | A colleague connected the same mailbox | Each Google account belongs to one CRM account. Use your own mailbox, or ask the administrator to disconnect it from the other account first. |
+
+If the consent page lists more permissions than expected, that is the
+`include_granted_scopes` behaviour: Google adds permissions you granted the
+same client earlier. Nothing extra is used.

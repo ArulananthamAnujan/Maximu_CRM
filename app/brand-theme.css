@@ -480,3 +480,7 @@
   .appShell.sidebarDocked .topbar .quickButton span { display: none; }
   .appShell.sidebarDocked .topbar .quickButton { padding: 0 12px; }
 }
+/* The outcome of a Google connection, shown once on the dark workspace card. */
+.appShell .workspaceConnection .connectionOutcome { margin: 8px 0 0; font-size: 13px; color: #ffd9a8 !important; }
+.appShell .workspaceConnection .connectionOutcome.ok { color: #bfe9c9 !important; }
+.appShell .workspaceConnection .connectionOutcome .textButton { margin-left: 8px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }

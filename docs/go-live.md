@@ -46,7 +46,7 @@ In the deployment (Netlify or Cloudflare) set:
 | `FIELD_ENCRYPTION_KEY` | Passport numbers (`openssl rand -base64 32`; never change it once data is stored) |
 | `GOOGLE_SERVICE_ACCOUNT_EMAIL`, `GOOGLE_PRIVATE_KEY`, `GOOGLE_SHARED_DRIVE_ID` | Document storage in the agency's Shared Drive |
 | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Optional. Case email (document requests, invoices, commission invoices, campaigns) goes from each officer's connected Gmail at no extra cost; this system sender is only the fallback for a case nobody has connected Gmail for, and the sender for staff task notifications |
-| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | Gmail and Google Calendar connections per staff member |
+| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | Gmail and Google Calendar connections per staff member. For a Workspace agency set the consent screen's user type to **Internal** so staff connect without Google verification; the README's "When Google refuses the connection" table covers every refusal Google shows |
 | `ANTHROPIC_API_KEY` | Copilot |
 | `INCIDENT_ALERT_WEBHOOK_URL` | Where the daily operations check posts an alert |
 | `PRODUCTION_URL` | The public address, used by the scheduled checks |
