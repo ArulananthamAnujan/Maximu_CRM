@@ -20,6 +20,8 @@ import { orgDate, orgTime } from "@/lib/timezone";
 import { renderTemplate } from "@/server/email";
 import { caseSenders, mailPossible, sendStaffEmail } from "@/server/staff-mail";
 import { drainClientNotices } from "@/server/client-notices";
+import { drainTaskEmails } from "@/server/task-notices";
+import { caseListSource } from "@/server/case-activity";
 import { publicOrigin } from "@/server/public-origin";
 import { findAccountByEmail, sendAccountSetup } from "@/server/account-access";
 
@@ -72,6 +74,8 @@ export async function GET(request: Request) {
     // whole load; the names of any that failed are reported to the client.
     const degraded: string[] = [];
     const lifecycleEnabled = await lifecycleReady(token);
+    // Latest work first, where the database has the activity view.
+    const caseSource = await caseListSource(token);
     const [
       clients,
       cases,
@@ -109,7 +113,7 @@ export async function GET(request: Request) {
         degraded,
       ),
       safeRestPaged(
-        `cases?select=id,client_id,branch_id,case_number,service_type,matter_type,owner_id,health,priority,progress,target,next_action,due_at,lifecycle_stage,visa_expiry_on,opened_at,closed_at,completed_at,reopened_at,custom_fields${portalWorkspace ? "" : "&lifecycle_stage=neq.enquiry"}&order=opened_at.desc`,
+        `${caseSource.table}?select=id,client_id,branch_id,case_number,service_type,matter_type,owner_id,health,priority,progress,target,next_action,due_at,lifecycle_stage,stage_entered_at,visa_expiry_on,opened_at,closed_at,completed_at,reopened_at,custom_fields${caseSource.column}${portalWorkspace ? "" : "&lifecycle_stage=neq.enquiry"}&order=${caseSource.order}`,
         token,
         CLIENT_CASE_LIMIT,
         degraded,
@@ -261,7 +265,7 @@ export async function GET(request: Request) {
       .map(row => String(row.case_id ?? "")).filter(id => id && !knownCases.has(id)))];
     for (let offset = 0; offset < parentCaseIds.length; offset += 120) {
       const ids = parentCaseIds.slice(offset, offset + 120).map(encodeURIComponent).join(",");
-      cases.push(...await safeRest(`cases?select=id,client_id,branch_id,case_number,service_type,matter_type,owner_id,health,priority,progress,target,next_action,due_at,lifecycle_stage,visa_expiry_on,opened_at,closed_at,completed_at,reopened_at&id=in.(${ids})`, token, degraded));
+      cases.push(...await safeRest(`cases?select=id,client_id,branch_id,case_number,service_type,matter_type,owner_id,health,priority,progress,target,next_action,due_at,lifecycle_stage,stage_entered_at,visa_expiry_on,opened_at,closed_at,completed_at,reopened_at&id=in.(${ids})`, token, degraded));
     }
     const knownClients = new Set(clients.map(row => String(row.id)));
     const parentClientIds = [...new Set([...cases, ...invoices, ...documents, ...enquiries, ...appointments]
@@ -440,6 +444,9 @@ export async function GET(request: Request) {
           completedAt: dateOnly(row.completed_at),
           reopenedAt: dateOnly(row.reopened_at),
           createdAt: row.opened_at ?? "",
+          // When the case last changed stage, including being reopened.
+          stageEnteredAt: row.stage_entered_at ?? "",
+          lastActivityAt: row.last_activity_at ?? "",
           updatedAt: client.updated_at ?? row.opened_at ?? "",
           highestQualification: clientIntake.highestQualification ?? "",
           testGiven: clientIntake.testGiven ?? "",
@@ -451,7 +458,7 @@ export async function GET(request: Request) {
             clientIntake.destinationCountry ??
             "",
           intake: latestApplication.intake ?? caseIntake.intake ?? clientIntake.intake ?? "",
-          source: client.source ?? "",
+          source: enquiry.source ?? client.source ?? "",
           campaign: enquiry.campaign ?? "",
           priority: row.priority ?? enquiry.priority ?? "medium",
           passportMasked: client.passport_masked ?? "",
@@ -469,6 +476,10 @@ export async function GET(request: Request) {
             caseIntake.visaType ??
             row.matter_type ??
             "",
+          // What the edit form's dropdowns open on.
+          enquiryStatus: enquiry.status ?? row.next_action ?? caseIntake.mainStatus ?? "",
+          detailedStatus: caseIntake.subStatus ?? "",
+          visaType: caseIntake.visaType ?? "",
           notesUnavailable: degraded.includes("case_notes"),
           latestNote: latestNote.body ?? "",
           latestNoteAt: latestNote.created_at ?? "",
@@ -1168,11 +1179,27 @@ export async function POST(request: Request) {
         service_type: serviceStream(body.workspace, body.matterType ?? body.type),
         matter_type: nullable(body.matterType ?? body.type),
         target: nullable(body.target),
-        next_action: nullable(body.stage),
+        next_action: detailedStatus(body.subStatus) ?? nullable(body.stage),
         due_at: nullableDate(body.due),
         health: normalHealth(body.health),
       };
       if (await lifecycleReady(token)) caseChanges.visa_expiry_on = visaExpiry;
+      // The detailed status and visa type live beside the imported fields in
+      // custom_fields; merge them so an edit keeps everything else on file.
+      if (body.subStatus !== undefined || body.visaType !== undefined) {
+        const [current] = await rest<Json[]>(
+          `cases?select=id,custom_fields&id=eq.${encodeURIComponent(caseId)}&limit=1`,
+          token,
+        );
+        if (!current) throw new LiveAccessError(403, "That case is not available to you.");
+        const fields: Json =
+          current.custom_fields && typeof current.custom_fields === "object" && !Array.isArray(current.custom_fields)
+            ? { ...(current.custom_fields as Json) }
+            : {};
+        if (body.subStatus !== undefined) fields.subStatus = detailedStatus(body.subStatus);
+        if (body.visaType !== undefined) fields.visaType = nullable(body.visaType);
+        caseChanges.custom_fields = fields;
+      }
       // Progress tracks the lifecycle stage, so an edit that does not carry a
       // progress value must not reset it to zero.
       if (body.progress !== undefined && body.progress !== "")
@@ -1189,16 +1216,23 @@ export async function POST(request: Request) {
       }
       await patchRow("cases", caseId, caseChanges, token);
       const [enquiry] = await rest<Json[]>(
-        `enquiries?select=id&case_id=eq.${encodeURIComponent(caseId)}&order=created_at.desc&limit=1`,
+        `enquiries?select=id,status&case_id=eq.${encodeURIComponent(caseId)}&order=created_at.desc&limit=1`,
         token,
       );
+      // An imported status keeps its original wording when the edit did not
+      // change it; only a different choice is stored in this product's form.
+      const statusKey = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+      const chosenStatus = statusKey(nullable(body.stage)) || "new";
       if (enquiry?.id)
         await patchRow("enquiries", String(enquiry.id), {
           source: nullable(body.source), campaign: nullable(body.campaign),
-          status: nullable(body.stage)?.toLowerCase().replace(/\s+/g, "_") || "new",
+          status: statusKey(enquiry.status) === chosenStatus ? enquiry.status : chosenStatus,
           score: leadScore(body), next_follow_up_at: nullableDate(body.due),
           lost_reason: nullable(body.lostReason),
         }, token);
+      // With no enquiry row to hold it, the source lives on the client.
+      else if (body.source !== undefined)
+        await patchRow("clients", clientId, { source: nullable(body.source) }, token);
       await auditEvent(
         org,
         actor,
@@ -1303,7 +1337,7 @@ export async function POST(request: Request) {
             priority: "medium",
             progress: Number(body.progress ?? 0),
             target: nullable(body.target),
-            next_action: nullable(body.subStatus) ?? nullable(body.stage),
+            next_action: detailedStatus(body.subStatus) ?? nullable(body.stage),
             due_at: nullableDate(body.due),
             // Written only when the lifecycle migration has been applied, so
             // an out-of-date database still accepts new cases.
@@ -1372,7 +1406,7 @@ export async function POST(request: Request) {
           case_id: caseId,
           branch_id: branchId, assigned_to: ownerId, source: nullable(body.source),
           campaign: nullable(body.campaign), priority: "medium",
-          status: (nullable(body.subStatus) ?? nullable(body.stage))?.toLowerCase().replace(/\s+/g, "_") || "new",
+          status: nullable(body.stage)?.toLowerCase().replace(/\s+/g, "_") || "new",
           score: leadScore(body), next_follow_up_at: followUp,
           lost_reason: nullable(body.lostReason),
           converted_at: null,
@@ -1403,6 +1437,7 @@ export async function POST(request: Request) {
     if (action === "task") {
       const id = nullable(body.requestId) ?? crypto.randomUUID();
       await supabaseRequest("/rest/v1/rpc/task_action", {method:"POST",body:JSON.stringify({p_action:"create",p_id:id,p_expected:null,p_values:{caseId:nullable(body.caseId),title:required(body.title,"Task title"),description:nullable(body.description),assignedTo:nullable(body.assignedTo)??actor,taskType:nullable(body.taskType)??"case_work",priority:String(body.priority||"medium").toLowerCase(),due:nullableDate(body.due)}})},token);
+      await drainTaskEmails(publicOrigin(request), actor);
       return Response.json({ok:true,id});
     }
 
@@ -3068,6 +3103,12 @@ function nullableDay(value: unknown): string | null {
   const date = new Date(`${parsed}T12:00:00Z`);
   if (Number.isNaN(date.getTime())) throw new InputError("Date is invalid.");
   return parsed.slice(0, 10);
+}
+// "No status" is the form's way of saying no detailed status was chosen; it is
+// not a status to file the enquiry under.
+function detailedStatus(value: unknown): string | null {
+  const chosen = nullable(value);
+  return chosen && chosen.toLowerCase() !== "no status" ? chosen : null;
 }
 function intakeFields(body: Json, excluded: string[]): Json {
   const result: Json = {};

@@ -21,6 +21,7 @@ import { CaseDocumentRequests } from "./case-document-requests";
 import { CaseFollowUpForm } from "./case-follow-up-form";
 import { CaseBranchTransfer } from "./case-branch-transfer";
 import { ComboBox } from "./combo-box";
+import { CALLING_CODES, COUNTRIES, LANGUAGES, stateOptions } from "@/lib/reference-lists";
 import { CourseMasters } from "./course-masters";
 import { DocumentActions } from "./document-actions";
 import { StaffDeleteDialog } from "./staff-delete-dialog";
@@ -150,6 +151,9 @@ type CaseRecord = {
   deferredApplications: number;
   completedAt: string;
   reopenedAt: string;
+  stageEnteredAt?: string;
+  /** When anything was last done on the case; what the lists are ordered by. */
+  lastActivityAt?: string;
   createdAt: string;
   destinationCountry: string;
   intake: string;
@@ -171,6 +175,7 @@ type CaseRecord = {
   notesUnavailable?: boolean;
   enquiryStatus?: string;
   detailedStatus?: string;
+  visaType?: string;
   nextFollowUpAt?: string;
   updatedAt?: string;
   alternatePhone?: string;
@@ -482,19 +487,6 @@ const STUDY_MATTER_TYPES = [
   "Student visa",
 ];
 
-const COUNTRY_CALLING_CODES = [
-  ["Australia", "+61"],
-  ["Bangladesh", "+880"],
-  ["Canada / United States", "+1"],
-  ["India", "+91"],
-  ["Nepal", "+977"],
-  ["New Zealand", "+64"],
-  ["Pakistan", "+92"],
-  ["Sri Lanka", "+94"],
-  ["United Arab Emirates", "+971"],
-  ["United Kingdom", "+44"],
-] as const;
-
 const COMMON_VISA_TYPES = [
   "Student Subclass 500",
   "Visitor Subclass 600",
@@ -537,6 +529,44 @@ const ENQUIRY_DETAIL_STATUSES = [
   "Wrong number",
   "Rejected",
 ] as const;
+
+const ENQUIRY_SOURCES = [
+  "Walk in",
+  "Referral",
+  "Website",
+  "Social media",
+  "Facebook",
+  "WhatsApp",
+  "Email marketing",
+  "Phone enquiry",
+  "Education expo",
+  "Agent",
+  "Existing client",
+] as const;
+
+// A dropdown can only show a value it has an option for. Records brought over
+// from the old CRM carry wording this product never offered ("Hot lead"), and
+// statuses are stored in snake_case ("follow_up"), so an edit form that simply
+// passed the recorded value to a <select> fell back to its first option, and
+// saving then overwrote what was on file. This matches the recorded value to
+// the list loosely and, when it is not there, keeps it as an extra choice.
+const choiceKey = (value: unknown) =>
+  String(value ?? "").toLowerCase().replace(/[\s_-]+/g, " ").trim();
+function recordedChoice(
+  options: readonly string[],
+  recorded: unknown,
+  fallback = "",
+  aliases: Record<string, string> = {},
+): { options: string[]; value: string } {
+  const raw = String(recorded ?? "").trim();
+  if (!raw) return { options: [...options], value: fallback };
+  const key = choiceKey(raw);
+  const match = options.find((option) => choiceKey(option) === key) ?? aliases[key];
+  if (match) return { options: [...options], value: match };
+  return { options: [...options, raw], value: raw };
+}
+const choiceLabel = (value: string) =>
+  value.includes("_") ? value.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase()) : value;
 
 type StudyChoiceDraft = {
   institutionId: string;
@@ -2695,7 +2725,7 @@ function CaseWorkspace({
         ? `Intake ${record.intake}`
         : record.highestQualification
           ? `${record.highestQualification}${record.yearPassed ? ` · ${record.yearPassed}` : ""}`
-          : record.enquiryStatus || "Status not set",
+          : choiceLabel(record.enquiryStatus || "") || "Status not set",
     };
     if (module === "defer") return {
       primary: record.due ? `Review ${orgDate(record.due)}` : "Review date not set",
@@ -2911,7 +2941,8 @@ function CaseWorkspace({
                   <button type="button" className="journeyInfoCell journeyInterestCell" onClick={() => onSelect(record)}>
                     <strong title={String(journey.primary)}>{journey.primary}</strong>
                     <span>{journey.secondary}</span>
-                    {module === "enquiries" && record.enquiryStatus && <small className="registerState">{record.enquiryStatus}</small>}
+                    {/* The status is stored as "new_inquiry"; it reads as words, and is not repeated when the line above already says it. */}
+                    {module === "enquiries" && record.enquiryStatus && choiceLabel(record.enquiryStatus) !== journey.secondary && <small className="registerState">{choiceLabel(record.enquiryStatus)}</small>}
                   </button>
                   <div className="journeyNoteCell">
                     <button type="button" onClick={() => onQuickAction(record, "timeline")}>
@@ -5987,6 +6018,8 @@ function catalogueLevelLabel(value: string | null | undefined) {
  */
 function CourseFinderView({ canManage }: { canManage: boolean }) {
   const [catalogueNow] = useState(() => Date.now());
+  const [universityId, setUniversityId] = useState("");
+  const institutionsLoaded = useRef(false);
   const [courses, setCourses] = useState<CourseFinderCourse[]>([]);
   const [countries, setCountries] = useState<CourseFacet[]>([]);
   const [levels, setLevels] = useState<CourseFacet[]>([]);
@@ -6045,6 +6078,7 @@ function CourseFinderView({ canManage }: { canManage: boolean }) {
       if (maxDuration) params.set("maxDuration", maxDuration);
       if (verifiedOnly) params.set("verified", "true");
       if (institution) params.set("institution", institution);
+      if (institutionsLoaded.current) params.set("institutions", "0");
       const response = await fetch(`/api/crm/course-finder?${params}`, { cache: "no-store", signal });
       const result = await response.json();
       if (!response.ok)
@@ -6053,7 +6087,9 @@ function CourseFinderView({ canManage }: { canManage: boolean }) {
       setCountries(result.countries || []);
       setLevels(result.levels || []);
       setFields(result.fields || []);
-      setInstitutions(result.institutions || []);
+      // The institution list comes with the first load only; later searches
+      // ask for it to be left out and keep the one already here.
+      if (result.institutions) { setInstitutions(result.institutions); institutionsLoaded.current = true; }
       setHealth(result.health || null);
       setSources(result.sources || []);
       setTotal(Number(result.total) || 0);
@@ -6073,6 +6109,11 @@ function CourseFinderView({ canManage }: { canManage: boolean }) {
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [load]);
 
+  // A university's name opens that university: its details and its courses
+  // by sector, with the forms to change them for those who maintain the
+  // catalogue. Coming back re-reads the results, which may have changed.
+  if (universityId)
+    return <CourseMasters institutionId={universityId} canManage={canManage} onClose={() => { setUniversityId(""); institutionsLoaded.current = false; void load(); }} />;
   if (!loaded)
     return (
       <article className="panel listPanel" aria-busy="true">
@@ -6175,7 +6216,7 @@ function CourseFinderView({ canManage }: { canManage: boolean }) {
                   <div className="courseInstitutionMark"><School size={19} /></div>
                   <div>
                     <span>{cleanCatalogueText(course.country)} · {cleanCatalogueText(course.campus || course.institution_city, "Campus to confirm")}</span>
-                    <strong>{cleanCatalogueText(course.institution_name)}</strong>
+                    <button type="button" className="courseInstitutionLink" title="See this university and its courses by sector" onClick={() => setUniversityId(course.institution_id)}>{cleanCatalogueText(course.institution_name)}</button>
                   </div>
                   <span className={current ? "sourceCurrentBadge" : "sourceReviewBadge"}>{current ? "Source checked" : "Verify with provider"}</span>
                 </header>
@@ -7972,6 +8013,9 @@ function AdminView({
                             })
                           }
                         >
+                          {!STAFF_LEVELS.some(([key]) => key === person.level) && person.level && (
+                            <option value={person.level}>{levelLabel(person.level)}</option>
+                          )}
                           {STAFF_LEVELS.map(([key]) => (
                             <option key={key} value={key}>
                               {levelLabel(key)}
@@ -10078,7 +10122,9 @@ function HistorySection({
             <label key={name}>
               {label}
               {requiredField ? " *" : ""}
-              {name === "testType" ? (
+              {name === "countryCode" ? (
+                <ComboBox name={name} required={requiredField} defaultValue={String(rowValue(editingRow, name))} options={COUNTRIES} placeholder="Select country" />
+              ) : name === "testType" ? (
                 <ComboBox name={name} required={requiredField} defaultValue={String(rowValue(editingRow, name))} options={["IELTS", "TOEFL", "PTE", "GRE", "GMAT", "SAT", "Duolingo", "CELPIP", "TOPIK", "JLPT", "Others"]} placeholder="Choose or type the test" />
               ) : (
               <input
@@ -10749,10 +10795,12 @@ function VisaMatterTab({
       >
         <label>
           Destination country *
-          <input
+          <ComboBox
             name="destinationCountry"
             required
-            defaultValue={text(value.destination_country) || "AU"}
+            defaultValue={text(value.destination_country) || "Australia"}
+            options={COUNTRIES}
+            placeholder="Select country"
           />
         </label>
         <label>
@@ -10830,11 +10878,12 @@ function VisaMatterTab({
         ).map(([name, label, key]) => (
           <label key={name}>
             {label}
+            {/* An imported answer that is not one of ours stays selectable. */}
             <select
               name={name}
-              defaultValue={text(value[key]) || "not_started"}
+              defaultValue={recordedChoice(CHECK_STATUS_OPTIONS, value[key], "not_started").value}
             >
-              {CHECK_STATUS_OPTIONS.map((option) => (
+              {recordedChoice(CHECK_STATUS_OPTIONS, value[key], "not_started").options.map((option) => (
                 <option key={option} value={option}>
                   {humanise(option)}
                 </option>
@@ -11027,7 +11076,7 @@ function FamilyTab({
           </label>
           <label>
             Nationality
-            <input name="nationality" />
+            <ComboBox name="nationality" options={COUNTRIES} placeholder="Select country" />
           </label>
           <label>
             Passport number
@@ -11135,6 +11184,31 @@ function RecordModal({
     editing?.matterType ||
       (workspace === "Direct Visa" ? "Migration enquiry" : "Education enquiry"),
   );
+  // What the edit form's dropdowns open on: the status, source and matter type
+  // already on file, including wording imported from the old CRM.
+  const mainStatusChoice = recordedChoice(
+    ENQUIRY_MAIN_STATUSES,
+    editing?.enquiryStatus,
+    "New Inquiry",
+    { new: "New Inquiry", "no status": "New Inquiry" },
+  );
+  // The detailed status falls back to the main one when none was recorded.
+  const detailStatusChoice = recordedChoice(
+    ENQUIRY_DETAIL_STATUSES,
+    editing && choiceKey(editing.detailedStatus) !== choiceKey(editing.enquiryStatus) &&
+      choiceKey(editing.detailedStatus) !== choiceKey(mainStatusChoice.value)
+      ? editing.detailedStatus
+      : "",
+    "No status",
+  );
+  const sourceChoice = recordedChoice(ENQUIRY_SOURCES, editing?.source);
+  const matterTypeList: readonly string[] =
+    workspace === "Direct Visa" ? DIRECT_VISA_MATTER_TYPES : STUDY_MATTER_TYPES;
+  const matterTypeOptions =
+    matterType && !matterTypeList.includes(matterType)
+      ? [...matterTypeList, matterType]
+      : matterTypeList;
+  const [currentCountry, setCurrentCountry] = useState("");
   const [checklistCaseId, setChecklistCaseId] = useState("");
   const [checklistSelection, setChecklistSelection] = useState<Set<string>>(new Set());
   const [studyChoices, setStudyChoices] = useState<StudyChoiceDraft[]>([
@@ -11164,6 +11238,7 @@ function RecordModal({
   const [openFor, setOpenFor] = useState(openKey);
   if (openKey !== openFor) {
     setOpenFor(openKey);
+    setCurrentCountry("");
     setChecklistCaseId(presetCaseId || "");
     setStudyChoices([blankStudyChoice()]);
     setEducationRows([blankEducation()]);
@@ -11383,8 +11458,7 @@ function RecordModal({
                 <label>
                   Mobile *
                   <span className="phoneFieldPair">
-                    <input name="phoneCountryCode" aria-label="Mobile country code" list="callingCodes" defaultValue="+61" />
-                    <datalist id="callingCodes">{COUNTRY_CALLING_CODES.map(([country, code]) => <option key={`${country}-${code}`} value={code}>{country}</option>)}</datalist>
+                    <ComboBox key={`code-${openKey}`} name="phoneCountryCode" ariaLabel="Mobile country code" options={CALLING_CODES} defaultValue="+61" />
                     <input
                       name="phone"
                       required
@@ -11399,7 +11473,7 @@ function RecordModal({
                 </label>
                 <label>
                   Nationality
-                  <input name="nationality" defaultValue={editing?.nationality} />
+                  <ComboBox key={`nationality-${openKey}`} name="nationality" defaultValue={editing?.nationality || ""} options={COUNTRIES} placeholder="Select or type a country" />
                 </label>
                 <label>
                   Matter type *
@@ -11409,10 +11483,7 @@ function RecordModal({
                     value={matterType}
                     onChange={(e) => setMatterType(e.target.value)}
                   >
-                    {(workspace === "Direct Visa"
-                      ? DIRECT_VISA_MATTER_TYPES
-                      : STUDY_MATTER_TYPES
-                    ).map((option) => (
+                    {matterTypeOptions.map((option) => (
                       <option key={option}>{option}</option>
                     ))}
                   </select>
@@ -11426,21 +11497,25 @@ function RecordModal({
                   />
                   <small>Optional at enquiry. Required before moving the case to Visa.</small>
                 </label>
-                <label>
-                  Branch
-                  <select
-                    name="branchId"
-                    defaultValue={editing?.branchId ?? ""}
-                  >
-                    <option value="">Your own branch</option>
-                    {branches.map((branch) => (
-                      <option key={branch.id} value={branch.id}>
-                        {branch.name}
-                        {branch.code ? ` (${branch.code})` : ""}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {/* Saving an edit never moved a case between branches; that is
+                    the branch transfer on the case itself. */}
+                {!editing && (
+                  <label>
+                    Branch
+                    <select
+                      name="branchId"
+                      defaultValue=""
+                    >
+                      <option value="">Your own branch</option>
+                      {branches.map((branch) => (
+                        <option key={branch.id} value={branch.id}>
+                          {branch.name}
+                          {branch.code ? ` (${branch.code})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 {editing?.ownerId ? (
                   <input type="hidden" name="ownerId" value={editing.ownerId} />
                 ) : null}
@@ -11456,20 +11531,20 @@ function RecordModal({
                   Main enquiry status
                   <select
                     name="stage"
-                    defaultValue={editing?.stage || "New Inquiry"}
+                    defaultValue={mainStatusChoice.value}
                   >
-                    {ENQUIRY_MAIN_STATUSES.map((status) => <option key={status}>{status}</option>)}
+                    {mainStatusChoice.options.map((status) => <option key={status} value={status}>{choiceLabel(status)}</option>)}
                   </select>
                 </label>
                 <label>
                   Detailed status
-                  <select name="subStatus" defaultValue="No status">
-                    {ENQUIRY_DETAIL_STATUSES.map((status) => <option key={status}>{status}</option>)}
+                  <select name="subStatus" defaultValue={detailStatusChoice.value}>
+                    {detailStatusChoice.options.map((status) => <option key={status} value={status}>{choiceLabel(status)}</option>)}
                   </select>
                 </label>
                 <label>
                   Visa type
-                  <ComboBox name="visaType" options={COMMON_VISA_TYPES} placeholder="Select or type the visa type" />
+                  <ComboBox key={openKey} name="visaType" defaultValue={editing?.visaType || ""} options={COMMON_VISA_TYPES} placeholder="Select or type the visa type" />
                 </label>
                 <label>
                   Next follow-up
@@ -11482,19 +11557,9 @@ function RecordModal({
                 {!editing && <label className="wide">Appointment remarks<input name="appointmentRemarks" placeholder="Purpose, preparation or location" /></label>}
                 <label>
                   Source
-                  <select name="source" defaultValue={editing?.source || ""}>
+                  <select name="source" defaultValue={sourceChoice.value}>
                     <option value="">Select source</option>
-                    <option>Walk in</option>
-                    <option>Referral</option>
-                    <option>Website</option>
-                    <option>Social media</option>
-                    <option>Facebook</option>
-                    <option>WhatsApp</option>
-                    <option>Email marketing</option>
-                    <option>Phone enquiry</option>
-                    <option>Education expo</option>
-                    <option>Agent</option>
-                    <option>Existing client</option>
+                    {sourceChoice.options.map((option) => <option key={option} value={option}>{choiceLabel(option)}</option>)}
                   </select>
                 </label>
                 <label>
@@ -11522,18 +11587,18 @@ function RecordModal({
                   <details open>
                     <summary>Personal, contact and passport details</summary>
                     <div className="intakeFields">
-                      <label>Alternate mobile<span className="phoneFieldPair"><input name="alternatePhoneCountryCode" aria-label="Alternate mobile country code" list="callingCodes" defaultValue="+61" /><input name="alternatePhone" placeholder="412 345 678" /></span></label>
+                      <label>Alternate mobile<span className="phoneFieldPair"><ComboBox name="alternatePhoneCountryCode" ariaLabel="Alternate mobile country code" options={CALLING_CODES} defaultValue="+61" /><input name="alternatePhone" placeholder="412 345 678" /></span></label>
                       <label>Gender<select name="gender" defaultValue=""><option value="">Select gender</option><option>Male</option><option>Female</option><option>Other</option><option>Prefer not to say</option></select></label>
                       <label>Marital status<select name="maritalStatus" defaultValue=""><option value="">Select status</option><option>Single</option><option>Married</option><option>Divorced</option><option>Widowed</option><option>Separated</option></select></label>
-                      <label>Country of birth<input name="countryOfBirth" /></label>
-                      <label>Current country<input name="currentCountry" /></label>
-                      <label>Preferred language<input name="preferredLanguage" /></label>
+                      <label>Country of birth<ComboBox name="countryOfBirth" options={COUNTRIES} placeholder="Select country" /></label>
+                      <label>Current country<ComboBox name="currentCountry" value={currentCountry} onChange={setCurrentCountry} options={COUNTRIES} placeholder="Select country" /></label>
+                      <label>Preferred language<ComboBox name="preferredLanguage" options={LANGUAGES} placeholder="Select language" /></label>
                       <label className="wide">Residential address<input name="addressLine" placeholder="Street address" /></label>
                       <label>City<input name="city" /></label>
-                      <label>State / province<input name="state" /></label>
+                      <label>State / province<ComboBox name="state" options={stateOptions(currentCountry)} placeholder={currentCountry ? "Select or type" : "Select state or province"} /></label>
                       <label>Postcode<input name="postcode" /></label>
                       <label>Passport number<input name="passportNumber" autoComplete="off" /></label>
-                      <label>Passport country<input name="passportCountry" /></label>
+                      <label>Passport country<ComboBox name="passportCountry" options={COUNTRIES} placeholder="Select country" /></label>
                       <label>Passport issue date<input name="passportIssue" type="date" /></label>
                       <label>Passport expiry date<input name="passportExpiry" type="date" /></label>
                     </div>
@@ -11592,10 +11657,10 @@ function RecordModal({
                         <label>Destination country<select name="migrationDestination" defaultValue="Australia"><option>Australia</option>{DESTINATION_COUNTRIES.filter((country) => country !== "Australia").map((country) => <option key={country}>{country}</option>)}</select></label>
                         <label>Current visa status<input name="currentVisaStatus" /></label>
                         <label>Visited another country?<select name="visitedOtherCountry" defaultValue=""><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select></label>
-                        <label>Country visited<input name="travelCountry" /></label>
+                        <label>Country visited<ComboBox name="travelCountry" options={COUNTRIES} placeholder="Select country" /></label>
                         <label>Date visited<input name="travelDate" type="date" /></label>
                         <label>Purpose of travel<input name="travelPurpose" /></label>
-                        <label>Previous visa country<input name="previousVisaCountry" /></label>
+                        <label>Previous visa country<ComboBox name="previousVisaCountry" options={COUNTRIES} placeholder="Select country" /></label>
                         <label>Previous visa type<input name="previousVisaType" /></label>
                         <label>Previous visa outcome<select name="previousVisaOutcome" defaultValue=""><option value="">Select outcome</option><option>Approved</option><option>Rejected</option><option>Withdrawn</option><option>Pending</option></select></label>
                         <label>Previous application date<input name="previousVisaApplied" type="date" /></label>
@@ -11622,7 +11687,7 @@ function RecordModal({
                             <label>Qualification<input value={education.qualification} onChange={(event) => update({ qualification: event.target.value })} /></label>
                             <label>Institution / board<input value={education.institution} onChange={(event) => update({ institution: event.target.value })} /></label>
                             <label>Subjects / stream<input value={education.field} onChange={(event) => update({ field: event.target.value })} /></label>
-                            <label>Country<input value={education.country} onChange={(event) => update({ country: event.target.value })} /></label>
+                            <label>Country<ComboBox value={education.country} onChange={(next) => update({ country: next })} options={COUNTRIES} ariaLabel="Country" placeholder="Select country" /></label>
                             <label>Started<input type="date" value={education.start} onChange={(event) => update({ start: event.target.value })} /></label>
                             <label>Year passed / completed<input type="date" value={education.end} onChange={(event) => update({ end: event.target.value })} /></label>
                             <label>Percentage / grade<input value={education.result} onChange={(event) => update({ result: event.target.value })} /></label>
@@ -11657,7 +11722,7 @@ function RecordModal({
                           return <fieldset className="repeatableIntakeRow" key={`employment-${index}`}><legend>Employment {index + 1}</legend>
                             <label>Company name<input value={employment.employer} onChange={(event) => update({ employer: event.target.value })} /></label>
                             <label>Position<input value={employment.position} onChange={(event) => update({ position: event.target.value })} /></label>
-                            <label>Country<input value={employment.country} onChange={(event) => update({ country: event.target.value })} /></label>
+                            <label>Country<ComboBox value={employment.country} onChange={(next) => update({ country: next })} options={COUNTRIES} ariaLabel="Country" placeholder="Select country" /></label>
                             <label>Start date<input type="date" value={employment.start} onChange={(event) => update({ start: event.target.value })} /></label>
                             <label>End date<input type="date" value={employment.end} onChange={(event) => update({ end: event.target.value })} /></label>
                             <label>Total experience<input value={months ? `${Math.floor(months / 12)}y ${months % 12}m` : ""} readOnly /></label>
@@ -11677,7 +11742,7 @@ function RecordModal({
                       <label>Date of birth<input name="spouseDob" type="date" /></label>
                       <label>Email<input name="spouseEmail" type="email" /></label>
                       <label>Mobile<input name="spousePhone" /></label>
-                      <label>Nationality<input name="spouseNationality" /></label>
+                      <label>Nationality<ComboBox name="spouseNationality" options={COUNTRIES} placeholder="Select country" /></label>
                       <label>Passport number<input name="spousePassport" autoComplete="off" /></label>
                       <label>Passport issue date<input name="spousePassportIssue" type="date" /></label>
                       <label>Passport expiry<input name="spousePassportExpiry" type="date" /></label>
@@ -11689,7 +11754,7 @@ function RecordModal({
                       <label className="checkboxLabel"><input name="spouseIncluded" type="checkbox" />Included in this application</label>
                       <label>Child full name<input name="childFullName" /></label>
                       <label>Child date of birth<input name="childDob" type="date" /></label>
-                      <label>Child nationality<input name="childNationality" /></label>
+                      <label>Child nationality<ComboBox name="childNationality" options={COUNTRIES} placeholder="Select country" /></label>
                       <label className="checkboxLabel"><input name="childIncluded" type="checkbox" />Child included in this application</label>
                     </div>
                     <small>Additional family members can be added as individual records in the case workspace.</small>
@@ -12226,6 +12291,7 @@ function HomeWorkspace() {
     [caseWindowId, setCaseWindowId] = useState(""),
     [editing, setEditing] = useState<CaseRecord | null>(null),
     [toast, setToast] = useState(""),
+    [connectionNotice, setConnectionNotice] = useState<{ ok: boolean; text: string } | null>(null),
     [formError, setFormError] = useState(""),
     [saving, setSaving] = useState(false),
     [quickOpen, setQuickOpen] = useState(false),
@@ -12598,6 +12664,20 @@ function HomeWorkspace() {
       if (workspaceRefreshRef.current === request) workspaceRefreshRef.current = null;
     }
   };
+  const refreshCaseRecord = async (caseId: string) => {
+    try {
+      const response = await fetch(`/api/crm/enquiries?caseId=${encodeURIComponent(caseId)}&limit=1`, { cache: "no-store" });
+      if (!response.ok) return;
+      const exact = ((await response.json()).records?.[0] ?? null) as CaseRecord | null;
+      if (!exact) return;
+      const merge = (item: CaseRecord) => item.dbId === caseId ? { ...item, ...exact } : item;
+      setSelected((current) => current ? merge(current) : current);
+      setEnquiryPageRecords((current) => current.map(merge));
+      setCases((current) => current.map(merge));
+    } catch {
+      // The full refresh that follows a save still brings the lists up to date.
+    }
+  };
   const queueWorkspaceRefresh = (invalidateEnquiries = false, broadcast = true) => {
     if (broadcast) notifyWorkspaceChanged();
     if (invalidateEnquiries) {
@@ -12801,7 +12881,18 @@ function HomeWorkspace() {
   }, [active, query, searchKey]);
   useEffect(() => {
     const timer = window.setTimeout(
-      () => {const params=new URL(window.location.href).searchParams;setCaseWindowId(params.get("case")??"");if(params.get("tab")==="tasks")setPreviewTab("tasks");if(params.get("module")==="work")setActiveModule("work");},
+      () => {
+        const address=new URL(window.location.href),params=address.searchParams;setCaseWindowId(params.get("case")??"");if(params.get("tab")==="tasks")setPreviewTab("tasks");if(params.get("module")==="work")setActiveModule("work");
+        // Coming back from Google: say plainly whether the mailbox was
+        // connected and, when it was not, why. The reason used to be dropped,
+        // so a failed connection looked like nothing had happened.
+        const outcome=params.get("gmail");
+        if(outcome){
+          const connectedAs=params.get("connected_as");
+          setConnectionNotice(outcome==="error"?{ok:false,text:params.get("workspace_error")||"Your Google connection could not be completed. Please try again."}:{ok:true,text:connectedAs?`Gmail is connected as ${connectedAs}, which differs from your CRM sign-in address. Email from the CRM is now sent from that mailbox.`:"Gmail is connected. Email from the CRM is now sent from your own mailbox."});
+          params.delete("gmail");params.delete("workspace_error");params.delete("connected_as");window.history.replaceState(window.history.state,"",address.toString());
+        }
+      },
       0,
     );
     return () => window.clearTimeout(timer);
@@ -13015,6 +13106,10 @@ function HomeWorkspace() {
       // later lifecycle stages does not need to reload all enquiry pages.
       const invalidatesEnquiries =
         kind === "case" && (!editing || editing.lifecycleStage === "enquiry");
+      // The open case is a copy taken when it was opened. Re-read the one
+      // record that was edited so the case page, the lists and the next Edit
+      // all show what was just saved rather than the copy from before.
+      if (kind === "case" && editing?.dbId) void refreshCaseRecord(editing.dbId);
       setModal(null);
       setEditing(null);
       setDuplicates(null);
@@ -13237,18 +13332,26 @@ function HomeWorkspace() {
       enquiryPageCacheRef.current.clear();
       setEnquiryPageRecords(current => current.filter(item => item.dbId !== record.dbId));
       setEnquiriesLoaded(false);
+      // The enquiry count is only re-read when the enquiry list is opened, so
+      // keep it in step here: the dashboard total drops as soon as one leaves.
+      if (record.lifecycleStage === "enquiry" && stage !== "enquiry")
+        setEnquiriesTotal((total) => Math.max(0, total - 1));
+      else if (record.lifecycleStage !== "enquiry" && stage === "enquiry")
+        setEnquiriesTotal((total) => total + 1);
       const movedDirect = record.serviceType === "direct_visa";
+      const moved = {
+        lifecycleStage: stage,
+        stageEnteredAt: new Date().toISOString(),
+        lastActivityAt: new Date().toISOString(),
+        stage: stageLabelFor(stage, movedDirect),
+        status: (stage === "completed" ? "completed" : stage === "deferred" ? "waiting" : "active") as CaseRecord["status"],
+      };
+      // An enquiry is loaded with the enquiry list, not with the other cases,
+      // so add it here: it must be on its new list as soon as it is moved.
       setCases((current) =>
-        current.map((item) =>
-          item.dbId === record.dbId
-            ? {
-                ...item,
-                lifecycleStage: stage,
-                stage: stageLabelFor(stage, movedDirect),
-                status: stage === "completed" ? "completed" : stage === "deferred" ? "waiting" : "active",
-              }
-            : item,
-        ),
+        current.some((item) => item.dbId === record.dbId)
+          ? current.map((item) => item.dbId === record.dbId ? { ...item, ...moved } : item)
+          : [{ ...record, ...moved }, ...current],
       );
       // Direct Visa's nav has no screen of its own for the student or
       // application stages: "Clients" is where the student stage lives, and
@@ -13585,7 +13688,7 @@ function HomeWorkspace() {
         enquiriesTotal={enquiriesTotal}
       />
     );
-  else if (active === "work") content = <TaskBoard onChanged={async()=>{notifyWorkspaceChanged();await refreshWorkspace();}}/>;
+  else if (active === "work") content = <TaskBoard pageTitle onChanged={async()=>{notifyWorkspaceChanged();await refreshWorkspace();}}/>;
   else if (active === "calendar")
     content = (
       <CalendarView
@@ -13842,8 +13945,17 @@ function HomeWorkspace() {
     const direct = serviceMode === "direct_visa";
     const inStream = (c: CaseRecord) =>
       (c.serviceType === "direct_visa") === direct;
+    // Most recently worked first: a case that was just moved here, reopened
+    // or noted on comes to the top instead of staying where its opening date
+    // put it, which left a reopened old case at the bottom of the list.
+    const lastActivity = (c: CaseRecord) =>
+      [c.lastActivityAt, c.stageEnteredAt, c.latestNoteAt, c.createdAt].reduce<number>((latest, value) => {
+        const time = value ? Date.parse(value) : NaN;
+        return Number.isNaN(time) ? latest : Math.max(latest, time);
+      }, 0);
+    const recentFirst = (rows: CaseRecord[]) => [...rows].sort((a, b) => lastActivity(b) - lastActivity(a));
     const atStage = (stage: LifecycleStage) =>
-      cases.filter((c) => c.lifecycleStage === stage && inStream(c));
+      recentFirst(cases.filter((c) => c.lifecycleStage === stage && inStream(c)));
     // The enquiry directory is server-paged independently from the large
     // workspace payload. RLS supplies the office boundary: Super Admin gets
     // every office, while branch roles receive only their permitted office.
@@ -13854,13 +13966,10 @@ function HomeWorkspace() {
       active === "enquiries"
         ? enquiryList
         : active === "students"
-          ? // Students is the enduring Study Abroad directory, not a
-            // temporary pipeline bucket. A converted student must remain
-            // findable here after applications are submitted or the case
-            // reaches the visa stage.
-            cases.filter(
-              (c) => inStream(c) && c.lifecycleStage !== "enquiry",
-            )
+          ? // A case is listed on one screen only: the one for the stage it
+            // is at. Once a student moves to application they leave this
+            // list and appear under Applications; search still finds them.
+            atStage("student")
           : active === "applications"
             ? atStage("application")
             : active === "visas"
@@ -13871,34 +13980,30 @@ function HomeWorkspace() {
                 // Clients, and the visa stage represents it once lodged, so
                 // both stages belong on this one list for Direct Visa.
                 direct
-                ? cases.filter(
+                ? recentFirst(cases.filter(
                     (c) =>
                       inStream(c) &&
                       (c.lifecycleStage === "application" ||
                         c.lifecycleStage === "visa"),
-                  )
+                  ))
                 : atStage("visa")
               : active === "direct_visas"
-                ? // Clients is the enduring Direct Visa directory. Keep a
-                  // person visible here throughout application, lodgement,
-                  // deferral and completion; the other screens are focused
-                  // operational views of the same case, not replacements for
-                  // the client record.
-                  cases.filter(
-                    (c) => inStream(c) && c.lifecycleStage !== "enquiry",
-                  )
+                ? // The same rule for Direct Visa: Clients holds the cases at
+                  // the client stage, and a case that moves on is listed
+                  // under Visa Applications instead.
+                  atStage("student")
                 : active === "case_complete"
                   ? atStage("completed")
                   : active === "defer"
                     ? // Two things an agency calls a deferral: the case itself
                       // parked at the deferred stage, and a case still being
                       // worked whose application moved to a later intake.
-                      cases.filter(
+                      recentFirst(cases.filter(
                         (c) =>
                           inStream(c) &&
                           (c.lifecycleStage === "deferred" ||
                             c.deferredApplications > 0),
-                      )
+                      ))
                     : direct
                       ? visa
                       : education;
@@ -13913,9 +14018,9 @@ function HomeWorkspace() {
                 ? "Cases at the application or visa stage"
                 : "Cases at the visa stage"
               : active === "direct_visas"
-                ? "Client directory"
+                ? "Cases at the client stage"
                 : active === "students"
-                  ? "Student directory"
+                  ? "Cases at the student stage"
                 : meta[active][0]
         }
         module={active}
@@ -14290,6 +14395,15 @@ function HomeWorkspace() {
           ) : null}
         </header>
         <div className="content">
+          {connectionNotice && (
+            <div className={`connectionNotice${connectionNotice.ok ? " ok" : ""}`} role={connectionNotice.ok ? "status" : "alert"}>
+              <div><strong>{connectionNotice.ok ? "Gmail connected" : "Gmail was not connected"}</strong><p>{connectionNotice.text}</p></div>
+              <button type="button" className="ghostButton" onClick={() => setConnectionNotice(null)}>Dismiss</button>
+            </div>
+          )}
+          {/* The task screen is worked in all day: it carries its own one-line
+              title in place of the banner. */}
+{!(active === "work" && role !== "client") && (
           <div className="pageTitle">
             <div>
               <span>
@@ -14319,6 +14433,7 @@ function HomeWorkspace() {
               </div>
             ) : null}
           </div>
+          )}
           {active === "dashboard" && role !== "client" && <WorkspaceConnection />}
           {canUse(accessIdentity,active)?content:<article className="panel listPanel"><h2>Choose an available function</h2><p>Your account has access to the functions shown in the menu.</p></article>}
         </div>
