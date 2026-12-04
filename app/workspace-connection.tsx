@@ -12,9 +12,10 @@ export function WorkspaceConnection() {
   useEffect(() => {
     if(!messagesEnabled&&!calendarEnabled)return;
     const controller = new AbortController();
-    const address = new URL(window.location.href);
-    const result = address.searchParams.get("gmail");
-    if (result) {
+    const announce = () => {
+      const address = new URL(window.location.href);
+      const result = address.searchParams.get("gmail");
+      if (!result) return;
       const problem = address.searchParams.get("workspace_error");
       const connectedAs = address.searchParams.get("connected_as");
       setOutcome(result === "error" && problem
@@ -22,7 +23,8 @@ export function WorkspaceConnection() {
         : { kind: "ok", text: connectedAs ? `Google connected as ${connectedAs}. Case email will go from that address; it differs from your CRM sign-in email.` : "Google connected. Gmail and Calendar are ready to use." });
       for (const key of ["workspace_error", "gmail", "connected_as"]) address.searchParams.delete(key);
       window.history.replaceState(window.history.state, "", address.toString());
-    }
+    };
+    announce();
     void fetch("/api/crm/workspace-connection", { cache: "no-store", signal: controller.signal }).then(async response => {
       const body = await response.json(); if (!response.ok) throw new Error(body.error);
       if (!controller.signal.aborted) setStatus(body);

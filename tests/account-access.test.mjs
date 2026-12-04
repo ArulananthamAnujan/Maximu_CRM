@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 
+// The Worker falls back to process.env for a service-role key when a request's
+// env carries none, so a key set on the machine running the tests would turn
+// the "no service key" cases into the service-role path. Every case here passes
+// the key it wants explicitly.
+delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
 const actorId = "11111111-1111-4111-8111-111111111111";
 const accountId = "22222222-2222-4222-8222-222222222222";
 const orgId = "33333333-3333-4333-8333-333333333333";
